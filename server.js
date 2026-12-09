@@ -560,11 +560,15 @@ async function computeStockSignal(symbol) {
     else if (rsi < 45)  score += 1;
     else if (rsi > 75)  score -= 3;
     else if (rsi > 65)  score -= 1;
+    // Deeply oversold (RSI < 30) is a mean-reversion setup: a falling MACD and a price below the
+    // 20-day average are exactly what you EXPECT there, so they must not cancel the buy signal.
+    // (Before this, an oversold stock had to also be above its 20-day average, which almost never happens.)
+    const deeplyOversold = rsi < 30;
     if (macd.trend === 'BULLISH')    score += 2;
-    else if (macd.trend === 'BEARISH') score -= 2;
+    else if (macd.trend === 'BEARISH' && !deeplyOversold) score -= 2;
     if (bb.position === 'OVERSOLD')  score += 2;
     if (bb.position === 'OVERBOUGHT') score -= 2;
-    if (!aboveMa20 && score > 0)     score -= 2; // below MA = trend penalty
+    if (!aboveMa20 && score > 0 && !deeplyOversold) score -= 2; // below MA = trend penalty (not for deeply oversold)
 
     let action = 'HOLD', confidence = 50;
     if (score >= 5)       { action='BUY';  confidence=Math.min(90, 60+(score/15)*35); }
@@ -1892,7 +1896,7 @@ async function sendTyping(chatId) {
 // ─── Claude AI Helper ──────────────────────────────────────────
 async function callClaude(prompt, maxTokens = 400, systemPrompt = null) {
   const body = {
-    model: 'claude-sonnet-4-5',
+    model: 'claude-sonnet-5-5',
     max_tokens: maxTokens,
     messages: [{ role: 'user', content: prompt }]
   };
@@ -1922,7 +1926,7 @@ async function fetchCryptoNews() {
         'anthropic-version': '2023-06-01'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         max_tokens: 400,
         tools: [{ type: 'web_search_20250305', name: 'web_search' }],
         messages: [{ role: 'user', content: 'Search for the latest cryptocurrency market news from the last 2 hours. Focus on Bitcoin, Ethereum, Solana, XRP. Return a brief 2-3 sentence summary.' }]
@@ -2363,7 +2367,7 @@ async function fetchSentimentScore(sym) {
         'anthropic-version': '2023-06-01'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
+        model: 'claude-sonnet-5-5',
         max_tokens: 400,
         tools: [{ type: 'web_search_20250305', name: 'web_search' }],
         messages: [{
@@ -2397,7 +2401,7 @@ async function fetchSentimentScore(sym) {
         'anthropic-version': '2023-06-01'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
+        model: 'claude-sonnet-5-5',
         max_tokens: 150,
         messages: [{
           role: 'user',
@@ -2978,6 +2982,33 @@ Use 🟢 BUY, 🔴 SELL, 🟡 HOLD. Use 📈 if up, 📉 if down.
 ${newsContext ? '\n📰 <b>NEWS:</b> [one sentence]' : ''}
 
 Only include coins above ${botConfig.confidenceMin}% confidence. If none qualify say "No strong signals right now."`;
+
+    // Ask Claude for the market write-up (this call was missing, which is why `advice` was undefined)
+    let advice = '';
+    try {
+      const advController = new AbortController();
+      const advTimeout    = setTimeout(() => advController.abort(), 60000);
+      const advResponse   = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        signal: advController.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': process.env.ANTHROPIC_API_KEY,
+          'anthropic-version': '2023-06-01'
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          max_tokens: 1200,
+          messages: [{ role: 'user', content: prompt }]
+        })
+      });
+      clearTimeout(advTimeout);
+      const advData = await advResponse.json();
+      if (advData.error) console.warn('[ADVISOR] Claude API error:', advData.error.message || JSON.stringify(advData.error));
+      advice = (advData.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n').trim();
+    } catch(advErr) {
+      console.warn('[ADVISOR] Claude call failed:', advErr.message);
+    }
 
     if (advice) {
       const advSetting = botConfig.notifications?.advisor;
@@ -3819,7 +3850,7 @@ Keep responses concise for Telegram. Use HTML: <b>bold</b> for key info. Be hone
         'anthropic-version': '2023-06-01'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
         max_tokens: 600,
         system: systemPrompt,
         messages: chatHistory[chatId]
@@ -4563,7 +4594,7 @@ If isNoise is true, set isSignificant to false.`;
         'anthropic-version': '2023-06-01'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
+        model: 'claude-sonnet-5-5',
         max_tokens: 300,
         messages: [{ role: 'user', content: prompt }]
       })
@@ -4770,7 +4801,7 @@ Only include signals with 5+ occurrences. Weight range: 0.3-2.0. Max change 0.3 
     const response   = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST', signal: controller.signal,
       headers: { 'Content-Type':'application/json', 'x-api-key':process.env.ANTHROPIC_API_KEY, 'anthropic-version':'2023-06-01' },
-      body: JSON.stringify({ model:'claude-sonnet-4-6', max_tokens:600, messages:[{ role:'user', content:prompt }] })
+      body: JSON.stringify({ model:'claude-sonnet-5-5', max_tokens:600, messages:[{ role:'user', content:prompt }] })
     });
     clearTimeout(timeout);
 
@@ -6432,8 +6463,10 @@ app.post('/api/bot/stop', requireAuth, (req, res) => {
   res.json({ success:true, message:'Bot stopped' });
 });
 
+let autoSellLoopId = 0; // each new loop gets a number; an older loop stops itself when a newer one starts
 async function startAutoSellLoop() {
-  while (botState.running) {
+  const myLoopId = ++autoSellLoopId;
+  while (botState.running && myLoopId === autoSellLoopId) {
     try { await runAutoSellCheck(); }
     catch(e) { console.error('[AUTO-SELL BOT ERROR]', e.message); }
     await new Promise(r => setTimeout(r, botConfig.checkInterval * 1000));
@@ -7206,7 +7239,7 @@ patternStrength and visualScore are 1-10. visionConfidence is 0-99.`;
         'anthropic-version': '2023-06-01'
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
+        model: 'claude-sonnet-5-5',
         max_tokens: 500,
         messages: [{
           role: 'user',
@@ -7419,7 +7452,7 @@ app.get('/api/onchain/:sym', requireAuth, async (req, res) => {
         'anthropic-version': '2023-06-01'
       },
       body: JSON.stringify({
-        model:      'claude-sonnet-4-6',
+        model:      'claude-sonnet-5-5',
         max_tokens: 400,
         tools:      [{ type: 'web_search_20250305', name: 'web_search' }],
         messages:   [{ role: 'user', content: prompt }]
