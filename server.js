@@ -1246,7 +1246,7 @@ let botConfig = {
   maxHoldHours:         120,  // 5 days max — exit even if no signal to free capital
   currencyMode:         'ALL', // crypto + US stocks — bot trades both markets autonomously
   autoBuy:              false,
-  autoBuyMaxAUD:        200,
+  autoBuyMaxAUD:        250,
   maxTradePct:          20,  // hard cap: no single trade can exceed this % of total portfolio value
   maxTotalExposurePct:  90,  // hard cap: total invested (vs cash) can't exceed this % across both brokers
   dayTradeMode:         false, // stocks only — force-closes every open stock position before market close each day
@@ -1706,6 +1706,14 @@ function loadData() {
       if (botConfig.stopLossPct < 2)   { botConfig.stopLossPct = 3;   console.log('[LOAD] Fixed stopLossPct → 3%'); }
       if (botConfig.confidenceMin > 80) { botConfig.confidenceMin = 65; console.log('[LOAD] Fixed confidenceMin → 65%'); }
       if (advisorSettings.intervalHours < 4) { advisorSettings.intervalHours = 8; console.log('[LOAD] Fixed advisor interval → 8h'); }
+      // One-time change (Dec 2026): auto-buy limit raised from A$200 to A$250 so high-confidence
+      // buys in extreme fear (sized up to ~A$232) are no longer forced back to a manual prompt.
+      // The flag is saved with the settings, so this runs once and never overrides a later change.
+      if (!botConfig.autoBuyMax250Applied) {
+        if (!(botConfig.autoBuyMaxAUD > 250)) botConfig.autoBuyMaxAUD = 250;
+        botConfig.autoBuyMax250Applied = true;
+        console.log('[LOAD] Auto-buy max trade size set to A$250');
+      }
       console.log(`[LOAD] Active: risk=${botConfig.riskLevel} confidence=${botConfig.confidenceMin}% stopLoss=${botConfig.stopLossPct}%`);
       return; // success
     } catch(e) { console.warn(`[LOAD] Failed to read ${src}:`, e.message); }
@@ -2368,20 +2376,23 @@ async function fetchSentimentScore(sym) {
       },
       body: JSON.stringify({
         model: 'claude-sonnet-5-5',
-        max_tokens: 400,
+        max_tokens: 1500,   // was 400 — newer models narrate while searching and ran out of room before the summary
         tools: [{ type: 'web_search_20250305', name: 'web_search' }],
         messages: [{
           role: 'user',
           content: `Search for the latest news on ${sym} cryptocurrency from the last 24 hours. ` +
-                    `Summarise what you find in 2-3 plain sentences — no formatting, no JSON, just the facts.`
+                    `Do not describe your searching. Reply with ONLY a 2-3 sentence plain-text summary of what you found — no formatting, no JSON, just the facts.`
         }]
       })
     });
     clearTimeout(searchTimeout);
 
     const searchData = await searchResponse.json();
-    const newsContext = (searchData.content || [])
-      .filter(c => c.type === 'text').map(c => c.text).join(' ').trim();
+    if (searchData.error) throw new Error('Search step API error: ' + (searchData.error.message || JSON.stringify(searchData.error)));
+    // Use the LAST text block (the final summary) — earlier ones are usually "I'll search for..." narration
+    const searchTexts = (searchData.content || [])
+      .filter(c => c.type === 'text' && c.text && c.text.trim()).map(c => c.text.trim());
+    const newsContext = (searchTexts.length ? searchTexts[searchTexts.length - 1] : '').trim();
 
     if (!newsContext) throw new Error('No news context returned from search step');
 
@@ -2402,11 +2413,12 @@ async function fetchSentimentScore(sym) {
       },
       body: JSON.stringify({
         model: 'claude-sonnet-5-5',
-        max_tokens: 150,
+        max_tokens: 300,
         messages: [{
           role: 'user',
           content: `Based on this news summary about ${sym}: "${newsContext}"\n\n` +
-                    `Score sentiment from -10 to +10. Return ONLY this JSON, nothing else:\n` +
+                    `Score sentiment from -10 to +10. If the summary has little or no useful news, use score 0 and label "Neutral". ` +
+                    `Reply with ONLY this JSON object and no other words:\n` +
                     `{"score":3,"label":"Mildly Bullish","reasons":["reason1"]}`
         }]
       })
@@ -2414,13 +2426,14 @@ async function fetchSentimentScore(sym) {
     clearTimeout(scoreTimeout);
 
     const scoreData = await scoreResponse.json();
+    if (scoreData.error) throw new Error('Scoring step API error: ' + (scoreData.error.message || JSON.stringify(scoreData.error)));
     const text = (scoreData.content || [])
       .filter(c => c.type === 'text').map(c => c.text).join('').trim();
 
     if (!text) throw new Error('Empty response from scoring step');
 
     const match = text.match(/\{[\s\S]*?\}/);
-    if (!match) throw new Error('No JSON in response');
+    if (!match) throw new Error('No JSON in response — got: "' + text.replace(/\s+/g,' ').slice(0,140) + '" | news was: "' + newsContext.replace(/\s+/g,' ').slice(0,100) + '"');
 
     const parsed = JSON.parse(match[0]);
     const result = {
